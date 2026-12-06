@@ -26,12 +26,15 @@
 #   - uni-agent with verl-project/uni-agent#375 (Ray SPREAD scheduling for ray_task runners at 4096 concurrency).
 #   - verl-hardware-plugin main >= 1a6b047 (precompile_train_step #193, vLLM async scheduling fix #197, FP8
 #     shared_expert direct install #201) plus #200 (forwards the VERL_TPU_EP_* knobs below).
-#   - torchtitan: the validated tree is branch google-pytorch/torchtitan jialeic/q397-repro-20261202 @ 394910b48.
-#     main has #232, #250, #251 and #243 merged, but the merged #243 dropped the graph_split pin options
-#     (USE_GRAPH_SPLIT_PIN_OPTS=False on main), #253 (no-drop chunked EP overflow) is still open, and the TT_SPLASH_* /
-#     TT_TOKAMAX_STACKED_Q / TT_EXPERT_AG_UNDER_GDN kernel knobs come from #244 (open; being split into #281-#283).
-#     On a torchtitan without #243 set USE_ROE_GRAPH_OPTS=False; on one without #253 set EP_CAPACITY_FACTOR=8.0
-#     EP_TOKEN_CHUNKS=8 (tokens above capacity are dropped otherwise).
+#   - verl-hardware-plugin#222 (engine_kwargs.tpu splash_attention.* / moe_* / lce_fwd_block_sizes /
+#     gdn_fused_chunk_size; no TT_* environment variables).
+#   - torchtitan: the Qwen3.5 config stack (main with #272/#273 + #281/#282/#283/#289; branch
+#     google-pytorch/torchtitan jialeic/qwen35-stack-integration) plus #253 (no-drop chunked EP overflow), and
+#     Tokamax with tokamax.ops.gated_delta_net (torchtitan/experiments/tpu/requirements.txt pins
+#     tokamax==0.0.19.dev20261203). Kernel tuning is torchtitan config passed through engine_kwargs.tpu by
+#     run_qwen3_5_35b_deepswe.sh (SPLASH_* / MOE_* / LCE_FWD_BLOCK_SIZES / GDN_FUSED_CHUNK_SIZE below). The merged
+#     #243 has no graph_split pin options, so USE_GRAPH_SPLIT_PIN_OPTS defaults to False. On a torchtitan without
+#     #253 set EP_CAPACITY_FACTOR=8.0 EP_TOKEN_CHUNKS=8 (tokens above capacity are dropped otherwise).
 #
 # Delegates launcher wiring and Hydra overrides to run_qwen3_5_35b_deepswe.sh.
 
@@ -49,7 +52,7 @@ export NNODES_TRAINER="${NNODES_TRAINER:-32}"
 export N_CHIPS_TRAINER="${N_CHIPS_TRAINER:-8}"
 export TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-1}"
 # CP=2 halves the per-rank micro-batch count of CP=4 at 64K and keeps attention/GDN CP traffic inside one chip pair.
-# With CP>=4 set TT_TOKAMAX_STACKED_Q=8 (CP=4) or 4 (CP=8) below: the stacked-Q splash heads must divide the
+# With CP>=4 set SPLASH_TOKAMAX_STACKED_Q=8 (CP=4) or 4 (CP=8) below: the stacked-Q splash heads must divide the
 # per-rank head count.
 export CONTEXT_PARALLEL_SIZE="${CONTEXT_PARALLEL_SIZE:-2}"
 export CONTEXT_PARALLEL_STRATEGY="${CONTEXT_PARALLEL_STRATEGY:-ulysses}"
@@ -59,8 +62,8 @@ export FUSE_QKV="${FUSE_QKV:-True}"
 export USE_KL_LOSS="${USE_KL_LOSS:-False}"
 
 # Trainer memory & EP compute
-# graph_trainer: every result above was measured with it, and the TT_*/VERL_TPU_* trainer knobs below are only
-# forwarded to the workers on this path (run_qwen3_5_35b_deepswe.sh).
+# graph_trainer: every result above was measured with it, and the engine_kwargs.tpu kernel knobs / VERL_TPU_* trainer
+# knobs below are only passed on this path (run_qwen3_5_35b_deepswe.sh).
 export USE_GRAPH_TRAINER_OPT="${USE_GRAPH_TRAINER_OPT:-True}"
 export PARAM_DTYPE="${PARAM_DTYPE:-bfloat16}"
 export FP32_MASTER="${FP32_MASTER:-True}"
@@ -95,14 +98,24 @@ export TRAINER_EXTRA_LIBTPU_INIT_ARGS="${TRAINER_EXTRA_LIBTPU_INIT_ARGS---xla_tp
 # Enqueue the next micro-batch while the current one runs.
 export VERL_TPU_ASYNC_MB_ENQUEUE="${VERL_TPU_ASYNC_MB_ENQUEUE:-1}"
 # Gated DeltaNet CP: all_to_all (head relayout) instead of allgather+reducescatter; all_to_all takes no reduce dtype.
+# Each rank then runs the fused Tokamax GDN (conv1d + SiLU on the Pallas conv kernels, chunk GDN_FUSED_CHUNK_SIZE)
+# on whole sequences for its half of the heads.
 export CP_GDN_STRATEGY="${CP_GDN_STRATEGY:-all_to_all}"
-# Tokamax splash tiles for CP=2 (google-pytorch/torchtitan#232). TT_TOKAMAX_STACKED_Q must be 8 at CP=4, 4 at CP=8.
-export TT_TOKAMAX_STACKED_Q="${TT_TOKAMAX_STACKED_Q:-16}"
-export TT_SPLASH_BLOCK_Q="${TT_SPLASH_BLOCK_Q:-128}"
-export TT_SPLASH_BLOCK_KV="${TT_SPLASH_BLOCK_KV:-1024}"
-export TT_SPLASH_BLOCK_KV_DKV="${TT_SPLASH_BLOCK_KV_DKV:-1024}"
-export TT_SPLASH_BLOCK_Q_DKV="${TT_SPLASH_BLOCK_Q_DKV:-1024}"
-export TT_SPLASH_MAX_COMPUTE_BLOCK="${TT_SPLASH_MAX_COMPUTE_BLOCK:-1024}"
+export GDN_FUSED_CHUNK_SIZE="${GDN_FUSED_CHUNK_SIZE-128}"
+# Save the GatedDeltaNet residuals of the last layer only (the fused-GDN default; the previous MaxText-GDN tree saved
+# 3): the 397B trainer peaks at ~94.6 GB of HBM.
+export SAVE_LAST_N_GDN="${SAVE_LAST_N_GDN:-1}"
+# Tokamax splash tiles for CP=2 (engine_kwargs.tpu.splash_attention.*; formerly TT_TOKAMAX_STACKED_Q / TT_SPLASH_*).
+# SPLASH_TOKAMAX_STACKED_Q must be 8 at CP=4, 4 at CP=8. The other splash / MoE / LCE / graph-trainer knobs keep the
+# run_qwen3_5_35b_deepswe.sh defaults (tokamax splash with the experimental forward scheduler, max block 2048, MoE VPU
+# router-gather backward, paired fused dInput, BF16 combine, inverse-permutation reuse, foreach grad accumulation and
+# expert all-gathers under GDN all on; the last two MoE options only act at EP=1).
+export SPLASH_TOKAMAX_STACKED_Q="${SPLASH_TOKAMAX_STACKED_Q:-16}"
+export SPLASH_BLOCK_Q="${SPLASH_BLOCK_Q:-128}"
+export SPLASH_BLOCK_KV="${SPLASH_BLOCK_KV:-1024}"
+export SPLASH_BLOCK_KV_DKV="${SPLASH_BLOCK_KV_DKV:-1024}"
+export SPLASH_BLOCK_Q_DKV="${SPLASH_BLOCK_Q_DKV:-1024}"
+export SPLASH_MAX_COMPUTE_BLOCK="${SPLASH_MAX_COMPUTE_BLOCK:-1024}"
 export SPLASH_MAX_BLOCK_SIZE="${SPLASH_MAX_BLOCK_SIZE-1024}"
 export FROZEN_PARAM_REGEX="${FROZEN_PARAM_REGEX-moe.router.gate}"
 export GDN_ROW_SLOT_LEN="${GDN_ROW_SLOT_LEN:-}"
@@ -116,10 +129,10 @@ export VERL_TPU_BIN_SLOT_LEN="${VERL_TPU_BIN_SLOT_LEN:-65536}"
 # VERL_TPU_EP_ROE_* env vars are forwarded by verl-hardware-plugin#200). Set USE_ROE_GRAPH_OPTS=False on a torchtitan
 # without #243: the graph_split / moe.roe_routing overrides below would otherwise fail option validation.
 export USE_ROE_GRAPH_OPTS="${USE_ROE_GRAPH_OPTS:-True}"
-# graph_split SparseCore pin options (forward_prefetch_pin_fraction, backward_pin_deferred_rs_*). These exist on the
-# validated torchtitan branch (pre-merge #243) but were dropped from #243 before it merged, so set
-# USE_GRAPH_SPLIT_PIN_OPTS=False on torchtitan main (the options would fail validation there).
-export USE_GRAPH_SPLIT_PIN_OPTS="${USE_GRAPH_SPLIT_PIN_OPTS:-True}"
+# graph_split SparseCore pin options (forward_prefetch_pin_fraction, backward_pin_deferred_rs_*). These existed only on
+# the pre-merge #243 branch (jialeic/q397-repro-20261202); the merged #243 dropped them and they fail option validation
+# on main, so they are off by default. Set True only on that older branch.
+export USE_GRAPH_SPLIT_PIN_OPTS="${USE_GRAPH_SPLIT_PIN_OPTS:-False}"
 export VERL_TPU_EP_ROE_WINDOW_ROUTING="${VERL_TPU_EP_ROE_WINDOW_ROUTING:-1}"
 export VERL_TPU_EP_ROE_SAVE_ROUTING_METADATA="${VERL_TPU_EP_ROE_SAVE_ROUTING_METADATA:-1}"
 export VERL_TPU_EP_ROE_REDUCE_BLOCK_SIZE="${VERL_TPU_EP_ROE_REDUCE_BLOCK_SIZE:-1792}"
