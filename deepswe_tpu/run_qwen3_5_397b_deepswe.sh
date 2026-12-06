@@ -108,8 +108,10 @@ export SAVE_LAST_N_GDN="${SAVE_LAST_N_GDN:-1}"
 # Tokamax splash tiles for CP=2 (engine_kwargs.tpu.splash_attention.*; formerly TT_TOKAMAX_STACKED_Q / TT_SPLASH_*).
 # SPLASH_TOKAMAX_STACKED_Q must be 8 at CP=4, 4 at CP=8. The other splash / MoE / LCE / graph-trainer knobs keep the
 # run_qwen3_5_35b_deepswe.sh defaults (tokamax splash with the experimental forward scheduler, max block 2048, MoE VPU
-# router-gather backward, paired fused dInput, BF16 combine, inverse-permutation reuse, foreach grad accumulation and
-# expert all-gathers under GDN all on; the last two MoE options only act at EP=1).
+# router-gather backward, paired fused dInput, inverse-permutation reuse, foreach grad accumulation and expert
+# all-gathers under GDN on; all bit-exact or tiling-only). BF16 top-k combine lowers precision (it only acts at EP=1,
+# so not on this EP8 Ring-of-Experts path), keep it off here.
+export MOE_BF16_COMBINE="${MOE_BF16_COMBINE:-False}"
 export SPLASH_TOKAMAX_STACKED_Q="${SPLASH_TOKAMAX_STACKED_Q:-16}"
 export SPLASH_BLOCK_Q="${SPLASH_BLOCK_Q:-128}"
 export SPLASH_BLOCK_KV="${SPLASH_BLOCK_KV:-1024}"
